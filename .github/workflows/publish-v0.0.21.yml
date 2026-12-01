@@ -1,0 +1,90 @@
+name: Publish eBao Studio v0.0.21
+
+on:
+  push:
+    branches:
+      - codex/release-v0-0-21-upload
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: ebao-release-v0.0.21
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'cqai-club/ebao-studio'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      EBAO_RELEASE_SHA: d3f36d058bbd42ef426e7152404c7814b6f7d4ec
+      EBAO_RELEASE_DIR: .official-desktop/releases/v0.0.21
+      EBAO_PACKAGE_RUN: '46632593529'
+      EBAO_CI_RUN: '46632593547'
+      EBAO_RELEASE_TAG: v0.0.21
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.18.0
+      - name: Verify the exact merged source and both successful runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for run in "$EBAO_PACKAGE_RUN" "$EBAO_CI_RUN"; do
+            result=$(gh run view "$run" --json headSha,conclusion --jq '.headSha + " " + .conclusion')
+            test "$result" = "$EBAO_RELEASE_SHA success"
+          done
+          merged_sha=$(gh pr view 73 --json state,headRefOid,mergeCommit | jq -er --arg sha "$EBAO_RELEASE_SHA" \
+            'select(.state == "MERGED" and .headRefOid == $sha) | .mergeCommit.oid')
+          [[ "$merged_sha" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$merged_sha" origin/master
+          git merge-base --is-ancestor "$EBAO_RELEASE_SHA" "$merged_sha"
+          test "$(git rev-parse "$EBAO_RELEASE_SHA^{tree}")" = "$(git rev-parse "$merged_sha^{tree}")"
+      - name: Verify Actions archives and stage the installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          inventory=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$EBAO_PACKAGE_RUN/artifacts")
+          for target in mac-arm64 mac-x64 win-x64; do
+            entry=$(jq -er --arg name "ebao-$target" --arg sha "$EBAO_RELEASE_SHA" '
+              [.artifacts[] | select(.name == $name and .digest != null and
+                .expired == false and .workflow_run.head_sha == $sha)]
+              | select(length == 1) | .[0] | [.id, .digest] | @tsv
+            ' <<< "$inventory")
+            read -r artifact digest <<< "$entry"
+            [[ "$artifact" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            zip_path="$RUNNER_TEMP/$artifact.zip"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$zip_path"
+            printf '%s  %s\n' "${digest#sha256:}" "$zip_path" | sha256sum -c -
+            mkdir -p "$EBAO_RELEASE_DIR/download/ebao-$target"
+            unzip -q "$zip_path" -d "$EBAO_RELEASE_DIR/download/ebao-$target"
+            rm "$zip_path"
+          done
+          node "$EBAO_RELEASE_DIR/stage.mjs" "$EBAO_RELEASE_SHA"
+      - name: Upload a draft, verify the attachments, and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          existing_tag=$(git ls-remote --tags origin "refs/tags/$EBAO_RELEASE_TAG")
+          if test -z "$existing_tag"; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$EBAO_RELEASE_TAG" "$EBAO_RELEASE_SHA" -F "$EBAO_RELEASE_DIR/provenance.json"
+            git push origin "refs/tags/$EBAO_RELEASE_TAG"
+          else
+            git fetch origin "refs/tags/$EBAO_RELEASE_TAG:refs/tags/$EBAO_RELEASE_TAG"
+            test "$(git cat-file -t "$EBAO_RELEASE_TAG")" = tag
+            test "$(git rev-parse "$EBAO_RELEASE_TAG^{commit}")" = "$EBAO_RELEASE_SHA"
+            git cat-file tag "$EBAO_RELEASE_TAG" | sed '1,/^$/d' | cmp - "$EBAO_RELEASE_DIR/provenance.json"
+          fi
+          gh release create "$EBAO_RELEASE_TAG" --verify-tag --draft --prerelease --latest=false \
+            --title 'e宝工坊 v0.0.21' --notes-file "$EBAO_RELEASE_DIR/publish.md" "$EBAO_RELEASE_DIR"/assets/*
+          EBAO_EXPECT_DRAFT=true bash "$EBAO_RELEASE_DIR/verify-publish.sh"
+          gh release edit "$EBAO_RELEASE_TAG" --draft=false --prerelease --latest=false
+          bash "$EBAO_RELEASE_DIR/verify-publish.sh"
