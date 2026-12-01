@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { APP_ID, PRODUCT_NAME, replacePackageSeam } from './package-ebao-desktop.mjs'
 import { buildAccountExtensions, createPreparationPlan } from './prepare-cqai-account.mjs'
 import { applyEbaoAccountRenderer, ebaoAccountPackagedClients } from './prepare-ebao-account-renderer.mjs'
+import { prepareEbaoNativeShell, RELEASE_CHECK_FILE } from './prepare-ebao-native-shell.mjs'
 import { buildWelcomePresentation, createWelcomePlan } from './prepare-ebao-welcome.mjs'
 import { prepareProductPluginRuntime } from './prepare-ebao-product-plugins.mjs'
 import { MAC_WORKER_EXECUTABLE, WORKER_RESOURCE_DIRECTORY, publisherWorkerBuild } from './publisher-worker-paths.mjs'
@@ -34,14 +35,7 @@ export function packageDesktopMain(source) {
   if (source.includes(PRODUCT_IDENTITY)) return source
   source = replacePackageSeam(source, 'let focusPrimaryWindow =', `${PRODUCT_IDENTITY}\nlet focusPrimaryWindow =`)
   source = replacePackageSeam(source, 'app.setAsDefaultProtocolClient("dsh")', 'app.setAsDefaultProtocolClient(ebaoDesktopProtocol)')
-  source = replacePackageSeam(source, 'applicationName: "DeepSeek Harness"', `applicationName: ${JSON.stringify(PRODUCT_NAME)}`)
   return replacePackageSeam(source, 'url === "dsh://open" || url === "dsh://open/"', 'url === `${ebaoDesktopProtocol}://open` || url === `${ebaoDesktopProtocol}://open/`')
-}
-
-export function packageDesktopHost(source, adapterPackageName) {
-  const overlay = `patchFiles: [join(runtimeDir, "node_modules", ${JSON.stringify(adapterPackageName)}, "cordis.patch.yml")],`
-  if (source.includes(overlay)) return source
-  return replacePackageSeam(source, 'patchFiles: [],', overlay)
 }
 
 export function packageWindowsUninstaller(source) {
@@ -81,10 +75,10 @@ function editGenerated(path, transform) {
   if (changed !== original) writeFileSync(path, changed, 'utf8')
 }
 
-function packageAccount(plan, runtime, artifacts) {
+export function installPackagedAccount(runtime, artifacts) {
   const modules = join(runtime, 'node_modules')
   const dsh = join(modules, '@deepseek-ai', 'dsh', 'package.json')
-  const host = join(modules, '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
+  const web = join(modules, '@deepseek-ai', 'dsh-web-app')
   const names = [artifacts.account, artifacts.adapter].map(directory => {
     const { name, version } = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'))
     cpSync(directory, join(modules, ...name.split('/')), { recursive: true })
@@ -96,8 +90,16 @@ function packageAccount(plan, runtime, artifacts) {
     for (const { name, version } of names) manifest.dependencies[name] = version
     return `${JSON.stringify(manifest, null, 2)}\n`
   })
-  editGenerated(host, source => packageDesktopHost(source, names[1].name))
-  editGenerated(join(plan.desktop, 'lib', 'main.js'), packageDesktopMain)
+  // Desktop selects the web-app bundle for its Profile. Account defaults must
+  // load before the user patch so ConfigEditor can persist model preferences.
+  const accountPatch = './ebao-account.patch.yml'
+  copyFileSync(join(artifacts.adapter, 'cordis.patch.yml'), join(web, accountPatch))
+  editGenerated(join(web, 'package.json'), source => {
+    const manifest = JSON.parse(source)
+    const defaults = [manifest.dsh.bundle.patch].flat().filter(path => path !== accountPatch)
+    manifest.dsh.bundle.patch = [...defaults, accountPatch]
+    return `${JSON.stringify(manifest, null, 2)}\n`
+  })
   return names.map(({ name }) => name)
 }
 
@@ -105,8 +107,10 @@ async function preparePackageRuntime(plan, paths) {
   await buildWelcomePresentation(plan)
   const accountPlan = createPreparationPlan({ root: plan.root, environment: {} })
   const artifacts = await buildAccountExtensions(accountPlan)
-  const sharedNames = packageAccount(plan, paths.dsh, artifacts)
-  sharedNames.push(await prepareProductPluginRuntime(accountPlan, paths.dsh))
+  const productPlugins = await prepareProductPluginRuntime(accountPlan, paths.dsh)
+  const sharedNames = [...installPackagedAccount(paths.dsh, artifacts), productPlugins]
+  editGenerated(join(plan.desktop, 'lib', 'main.js'), packageDesktopMain)
+  prepareEbaoNativeShell(plan.desktop)
   applyEbaoAccountRenderer(ebaoAccountPackagedClients(join(paths.dsh, 'node_modules')))
 
   const { prepareRuntimeManifests } = await import(pathToFileURL(join(plan.desktop, 'scripts', 'prepare-runtime-manifests.ts')))
@@ -134,8 +138,9 @@ export function createEbaoBuilderConfig(createOfficialConfig, environment = proc
     ...config,
     productName: PRODUCT_NAME,
     protocols: [{ name: PRODUCT_NAME, schemes: ['ebao'] }],
+    files: [...config.files, `lib/${RELEASE_CHECK_FILE}`],
     artifactName: 'eBao-Studio-${version}-${os}-${arch}-unsigned.${ext}',
-    extraMetadata: { ...metadata, name: PACKAGE_NAME, version: productVersion },
+    extraMetadata: { ...metadata, name: PACKAGE_NAME, version: productVersion, description: `${PRODUCT_NAME}桌面客户端` },
     extraResources: [
       ...extraResources,
       { from: windows ? join(brandDirectory, 'app-windows.png') : macIcon, to: 'icon.png' },

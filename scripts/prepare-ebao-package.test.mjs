@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { APP_ID, PRODUCT_NAME, createEbaoPackageEnvironment, packageOfficeSmokeSource, packageSmokeSource, prepareDevelopmentSource } from './package-ebao-desktop.mjs'
-import { createEbaoBuilderConfig, packageDesktopHost, packageDesktopMain, packageWindowsInstaller, packageWindowsUninstaller } from './prepare-ebao-package.mjs'
+import { createEbaoBuilderConfig, installPackagedAccount, packageDesktopMain, packageWindowsInstaller, packageWindowsUninstaller } from './prepare-ebao-package.mjs'
 import { PRODUCT_PLUGIN_BUNDLES, PRODUCT_PLUGIN_PACKAGE, installProductPlugins, linkOfficialSdkPackages } from './prepare-ebao-product-plugins.mjs'
 import { publisherWorkerBuild } from './publisher-worker-paths.mjs'
 
@@ -28,6 +28,7 @@ test('e宝 builder keeps upstream packaging checks while selecting its own versi
   const afterPack = () => {}
   const runtime = { from: '/runtime', to: 'runtime' }
   const fixture = {
+    files: ['lib/main.js'],
     extraMetadata: { dshMandatoryUpdatePolicy: { origin: 'https://download.deepseek.com' }, upstreamField: true },
     extraResources: [runtime, { from: '/harness/icon.png', to: 'icon.png' }, { from: '/harness/tray.ico', to: 'tray.ico' }],
     mac: { extendInfo: { CFBundleLocalizations: ['zh_CN'] } }, beforePack, afterPack,
@@ -38,8 +39,9 @@ test('e宝 builder keeps upstream packaging checks while selecting its own versi
   }, { DSH_DESKTOP_UNSIGNED: '1', DSH_DESKTOP_TARGET_PLATFORM: 'darwin', DSH_DESKTOP_TARGET_ARCH: 'arm64' })
   const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
   assert.equal(config.productName, PRODUCT_NAME)
-  assert.deepEqual(config.extraMetadata, { name: 'ebao-studio-desktop', version, upstreamField: true })
+  assert.deepEqual(config.extraMetadata, { name: 'ebao-studio-desktop', version, description: `${PRODUCT_NAME}桌面客户端`, upstreamField: true })
   assert.deepEqual(config.protocols, [{ name: PRODUCT_NAME, schemes: ['ebao'] }])
+  assert.deepEqual(config.files, ['lib/main.js', 'lib/ebao-release-check.mjs'])
   assert.match(config.artifactName, /^eBao-Studio-.*-unsigned\./u)
   assert.deepEqual(config.mac.extendInfo.CFBundleLocalizations, ['zh_CN'])
   const brand = name => fileURLToPath(new URL(`../assets/desktop-brand/${name}`, import.meta.url))
@@ -65,26 +67,52 @@ test('e宝 builder keeps upstream packaging checks while selecting its own versi
   assert.throws(() => createEbaoBuilderConfig(() => fixture, { DSH_DESKTOP_UNSIGNED: '0' }), /unsigned/u)
 })
 
-test('generated package transforms isolate installed state and mount the account as a launcher overlay', () => {
+test('generated package transforms isolate installed state', () => {
   const main = [
     'let focusPrimaryWindow = () => {};',
     'app.setAsDefaultProtocolClient("dsh");',
-    'app.setAboutPanelOptions({ applicationName: "DeepSeek Harness" });',
     'if (url === "dsh://open" || url === "dsh://open/") focusPrimaryWindow();',
   ].join('\n')
   const localized = packageDesktopMain(main)
   assert.match(localized, /if \(app\.isPackaged\) \{[\s\S]*?app\.setPath\("userData", userData\);[\s\S]*?\.ebao-studio/u)
   assert.match(localized, /app\.isPackaged \? "ebao" : "dsh"/u)
   assert.match(localized, /EBAO_PUBLISHER_WORKER = process\.platform === "win32"/u)
-  assert.ok(localized.includes(`applicationName: ${JSON.stringify(PRODUCT_NAME)}`))
   assert.equal(packageDesktopMain(localized), localized)
   assert.throws(() => packageDesktopMain(''), /seam changed/u)
+})
 
-  const adapter = '@cqaiclub/fixture'
-  const host = packageDesktopHost('const config = { patchFiles: [], args: [] };', adapter)
-  assert.match(host, /patchFiles: \[join\(runtimeDir, "node_modules", "@cqaiclub\/fixture", "cordis.patch.yml"\)\]/u)
-  assert.equal(packageDesktopHost(host, adapter), host)
-  assert.throws(() => packageDesktopHost('patchFiles: []', adapter), /seam changed/u)
+test('the packaged CQAI account patch is a bundle default in existing and fresh Desktop Profiles', t => {
+  const fixture = mkdtempSync(join(tmpdir(), 'ebao-packaged-account-'))
+  t.after(() => rmSync(fixture, { force: true, recursive: true }))
+  const runtime = join(fixture, 'runtime')
+  const modules = join(runtime, 'node_modules')
+  const account = join(fixture, 'account')
+  const adapter = join(fixture, 'adapter')
+  const cli = join(modules, '@deepseek-ai', 'dsh')
+  const web = join(modules, '@deepseek-ai', 'dsh-web-app')
+  const manifests = [
+    [account, { name: '@cqaiclub/dsn-account', version: '1.0.0' }],
+    [adapter, { name: '@cqaiclub/desktop-account', version: '1.0.0' }],
+    [cli, { dependencies: { '@deepseek-ai/dsh-web-app': '0.2.2-rc.5' } }],
+    [web, { dsh: { bundle: { patch: ['./official.yml', './ebao-default-plugins/1.patch.yml'] } } }],
+  ]
+  for (const [directory, manifest] of manifests) {
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'package.json'), JSON.stringify(manifest))
+  }
+  const accountPatch = '- insert: [{ id: cqaiclub-dsn-account, name: "@cqaiclub/dsn-account" }]\n'
+  writeFileSync(join(adapter, 'cordis.patch.yml'), accountPatch)
+
+  const artifacts = { account, adapter }
+  assert.deepEqual(installPackagedAccount(runtime, artifacts), ['@cqaiclub/dsn-account', '@cqaiclub/desktop-account'])
+  installPackagedAccount(runtime, artifacts)
+  const readManifest = directory => JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'))
+  const defaults = readManifest(web).dsh.bundle.patch
+  assert.deepEqual(defaults, ['./official.yml', './ebao-default-plugins/1.patch.yml', './ebao-account.patch.yml'])
+  assert.equal(readFileSync(join(web, defaults.at(-1)), 'utf8'), accountPatch)
+  assert.deepEqual(readManifest(cli).dependencies, {
+    '@deepseek-ai/dsh-web-app': '0.2.2-rc.5', '@cqaiclub/dsn-account': '1.0.0', '@cqaiclub/desktop-account': '1.0.0',
+  })
 })
 
 test('source product overlay is applied after official development project preparation', () => {

@@ -49,6 +49,6 @@ corepack yarn check
 
 多平台发布使用固定版本的 MatrixMedia Publisher Worker，构建命令和产物路径记录在 [publisher-worker.json](../vendor/matrixmedia/publisher-worker.json)。Desktop packages 工作流在各目标上先构建 Worker，再执行安装包构建。本地打包前，按同一工作流初始化 `matrixmedia-publisher` 并在 Node.js `20.19.5` 环境构建 Worker，随后切回根项目的 Node.js 版本运行打包命令。Mac 使用通用 Worker，Windows 使用 x64 Worker。
 
-安装包由 GitHub Actions 的 Desktop packages 工作流按目标构建。测试预发布提供 macOS Apple 芯片版、macOS Intel 版、Windows x64 版和 `SHA256SUMS`，通过 GitHub Releases 和 GitCode 分发，采用手动下载安装。
+安装包由 GitHub Actions 的 Desktop packages 工作流按目标构建。测试预发布提供 macOS Apple 芯片版、macOS Intel 版、Windows x64 版和 `SHA256SUMS`。应用菜单中的「检查更新」会查询 GitHub Releases 上适用于当前平台的新版本，安装包由用户手动下载安装。GitCode 也提供安装包下载。
 
 下载见 [e宝工坊 Releases](https://github.com/cqai-club/ebao-studio/releases)。

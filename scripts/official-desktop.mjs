@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildAccountExtensions, createPreparationPlan, prepareProfile } from './prepare-cqai-account.mjs'
 import { applyEbaoAccountRenderer, ebaoAccountWorkspaceClients } from './prepare-ebao-account-renderer.mjs'
+import { prepareEbaoNativeShell } from './prepare-ebao-native-shell.mjs'
 import { prepareEbaoSourceIcons } from './prepare-ebao-source-icons.mjs'
 import { buildWelcomePresentation, createWelcomePlan } from './prepare-ebao-welcome.mjs'
 import { buildProductPlugins } from './prepare-ebao-product-plugins.mjs'
@@ -191,7 +192,10 @@ export async function executeOfficialDesktopPlan(plan, {
   account = prepareAccount,
   renderer = () => applyEbaoAccountRenderer(ebaoAccountWorkspaceClients(plan.cwd)),
   welcome = () => buildWelcomePresentation(createWelcomePlan()),
-  sourceIcons = () => prepareEbaoSourceIcons(plan.cwd),
+  sourceShell = () => {
+    prepareEbaoSourceIcons(plan.cwd)
+    prepareEbaoNativeShell(join(plan.cwd, 'apps', 'desktop'))
+  },
   productPlugins = async () => {
     const artifacts = await buildProductPlugins(createPreparationPlan({ root: dirname(plan.cwd), environment: {} }))
     artifacts.dispose()
@@ -207,7 +211,7 @@ export async function executeOfficialDesktopPlan(plan, {
     await account(plan.action, plan)
     await renderer()
     await welcome()
-    await sourceIcons()
+    await sourceShell()
     const hook = pathToFileURL(join(dirname(plan.cwd), 'scripts', 'package-ebao-desktop.mjs')).href
     const env = {
       ...plan.env, EBAO_DESKTOP_DEVELOPMENT: '1',
@@ -232,7 +236,7 @@ export async function main(args = process.argv.slice(2)) {
   if (options.printConfig) {
     const { action, command, args: commandArgs, cwd, state } = plan
     const ownedLayers = ['CQAI account', 'e宝 account renderer', 'e宝 welcome', 'e宝 product plugins']
-    const sourceLayers = [...ownedLayers, 'e宝 desktop icons']
+    const sourceLayers = [...ownedLayers, 'e宝 native shell']
     const preparation = action === 'dev' ? ['official build:artifacts', 'official build:desktop', ...sourceLayers]
       : action === 'start' ? sourceLayers : action === 'build' ? ownedLayers : action.startsWith('package:') ? ['e宝 package staging'] : []
     process.stdout.write(`${JSON.stringify({ action, command, args: commandArgs, preparation, cwd, state }, null, 2)}\n`)
