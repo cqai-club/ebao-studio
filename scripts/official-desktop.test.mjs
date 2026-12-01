@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { assertOfficialCheckout, createOfficialDesktopPlan, executeOfficialDesktopPlan, parseArguments, pruneStaleDependencyLinks, runOfficialDesktop } from './official-desktop.mjs'
+import { brandNativeAppPreload, brandNativeLocale, brandNativeMain } from './prepare-ebao-native-shell.mjs'
 import { applyEbaoSourceIcons } from './prepare-ebao-source-icons.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -63,10 +64,10 @@ test('only packaging enables e宝 package preparation and preserves existing Nod
   assert.equal(source.env.NODE_OPTIONS, '--no-warnings')
 })
 
-test('owned account, renderer and source icons are prepared after the final upstream build', async () => {
+test('owned account, renderer and native shell are prepared after the final upstream build', async () => {
   for (const [action, expected] of [
-    ['dev', ['build:artifacts', 'build:desktop', 'account:dev', 'renderer', 'welcome', 'sourceIcons', 'start:desktop']],
-    ['start', ['account:start', 'renderer', 'welcome', 'sourceIcons', 'start:desktop']],
+    ['dev', ['build:artifacts', 'build:desktop', 'account:dev', 'renderer', 'welcome', 'sourceShell', 'start:desktop']],
+    ['start', ['account:start', 'renderer', 'welcome', 'sourceShell', 'start:desktop']],
     ['build', ['build:artifacts', 'account:build', 'renderer', 'welcome', 'productPlugins']],
     ['package:dir', ['package:desktop:dir']],
   ]) {
@@ -76,7 +77,7 @@ test('owned account, renderer and source icons are prepared after the final upst
       account: async mode => { steps.push(`account:${mode}`) },
       renderer: async () => { steps.push('renderer') },
       welcome: async () => { steps.push('welcome') },
-      sourceIcons: async () => { steps.push('sourceIcons') },
+      sourceShell: async () => { steps.push('sourceShell') },
       productPlugins: async () => { steps.push('productPlugins') },
     })
     assert.equal(code, 0)
@@ -92,7 +93,7 @@ test('failed upstream builds or owned preparation never launch the graphical app
       account: async () => { assert.fail('preparation followed a failed build') },
       renderer: async () => { assert.fail('renderer overlay followed a failed build') },
       welcome: async () => { assert.fail('overlay followed a failed build') },
-      sourceIcons: async () => { assert.fail('source icons followed a failed build') },
+      sourceShell: async () => { assert.fail('native shell preparation followed a failed build') },
     })
     assert.equal(code, 9)
     assert.equal(steps.includes('start:desktop'), false)
@@ -102,8 +103,77 @@ test('failed upstream builds or owned preparation never launch the graphical app
     account: async () => {},
     renderer: async () => {},
     welcome: async () => {},
-    sourceIcons: async () => { throw new Error('upstream icon seam changed') },
+    sourceShell: async () => { throw new Error('upstream icon seam changed') },
   }), /upstream icon seam changed/)
+})
+
+test('native shell branding covers localized menus, dialogs and manual updates', async () => {
+  const languages = ['zh', 'ja', 'es', 'fr', 'de', 'ru', 'pt']
+  const productFields = ['aboutMenu', 'aboutProduct', 'hideApplication', 'quitApplication', 'openApplication',
+    'quitTitle', 'startupFailed', 'welcomeTitle', 'welcomeBrand', 'welcomeTaglineBrand', 'updateTitle']
+  const localeFixture = locale => [
+    ...productFields.map(field => `${field}: "DeepSeek Harness ${locale}",`),
+    'cliCommandMenu: "Manage dsh Command…",',
+    'cliCommandTitle: "Manage dsh Command",',
+    'cliCommandNewTerminal: "Run dsh --version.",',
+    'checkUpdatesMenu: "Check for Updates…",',
+    'startupAddressInUse: "Another DSH instance is running.",',
+  ]
+  const locale = [
+    '//#region lib/types/locale.js',
+    'const en = {', ...localeFixture('en').map(field => `\t${field}`), '};',
+    'const dictionaries = {', '\ten,',
+    ...languages.flatMap(language => [`\t${language}: {`, ...localeFixture(language).map(field => `\t\t${field}`), '\t},']),
+    '};', '//#endregion',
+  ].join('\n')
+  const main = `${locale}
+app.setAboutPanelOptions({ applicationName: "DeepSeek Harness" });
+const applicationItems = () => [
+  { label: dictionaries.zh.checkUpdatesMenu, click: () => { openUpdatePrompt(true); } },
+];
+applicationItems()[0].click();
+dictionaries;`
+  const changed = brandNativeMain(main)
+  const requests = []
+  const about = []
+  assert.match(changed, /import \{ checkEbaoRelease, createEbaoUpdatePrompt \} from "\.\/ebao-release-check\.mjs"/u)
+  const dictionaries = runInNewContext(changed.replace(/^import .*\n/gmu, ''), {
+    app: { isPackaged: true, getVersion: () => '0.0.20', setAboutPanelOptions: options => about.push(options.applicationName) },
+    process: { platform: 'darwin', arch: 'arm64' },
+    shell: { openExternal: async () => { assert.fail('The menu should check before opening a URL') } },
+    createEbaoUpdatePrompt: ({ check, version }) => () => check(version()),
+    checkEbaoRelease: async ({ currentVersion, platform, arch }) => { requests.push([currentVersion, platform, arch]) },
+  })
+  for (const [language, messages] of Object.entries(dictionaries)) {
+    for (const field of productFields) assert.equal(messages[field], `e宝工坊 ${language}`)
+    assert.equal(messages.cliCommandNewTerminal, 'Run dsh --version.')
+  }
+  assert.equal(dictionaries.zh.cliCommandMenu, '管理终端命令…')
+  assert.equal(dictionaries.zh.checkUpdatesMenu, '检查更新…')
+  assert.equal(dictionaries.en.checkUpdatesMenu, 'Check for Updates…')
+  assert.deepEqual(about, ['e宝工坊'])
+  assert.deepEqual(requests, [['0.0.20', 'darwin', 'arm64']])
+  assert.equal(brandNativeMain(changed), changed)
+  const previous = main.replace('const applicationItems', 'const openEbaoReleases = () => shell.openExternal("https://github.com/cqai-club/ebao-studio/releases");\n\tconst applicationItems')
+    .replace('openUpdatePrompt(true);', 'openEbaoReleases().catch(console.error);')
+  assert.equal(brandNativeMain(previous), changed)
+  assert.throws(() => brandNativeLocale(locale.replace('aboutMenu:', 'renamed:')), /en.aboutMenu/u)
+
+  const preload = `${locale}
+function desktopBridge() {
+\treturn {
+\t\tupdates: {
+\t\t\tchannels: {
+\t\t\t\tget: () => electron.ipcRenderer.invoke(DESKTOP_IPC.updatesChannelGet),
+\t\t\t},
+\t\t\tstatus: () => electron.ipcRenderer.invoke(DESKTOP_IPC.updatesStatus),
+\t\t}
+\t};
+}
+desktopBridge().updates;`
+  const brandedPreload = brandNativeAppPreload(preload)
+  assert.deepEqual(Object.keys(runInNewContext(brandedPreload)), ['status'])
+  assert.equal(brandNativeAppPreload(brandedPreload), brandedPreload)
 })
 
 test('source shells use e宝 Dock, window, About and tray artwork', async () => {
@@ -275,7 +345,7 @@ test('inspection is read-only and does not disclose unrelated environment values
     assert.equal(result.status, 0, result.stderr)
     const config = JSON.parse(result.stdout)
     assert.deepEqual(config.args, ['pnpm', 'run', 'start:desktop'])
-    assert.ok(config.preparation.includes('e宝 desktop icons'))
+    assert.ok(config.preparation.includes('e宝 native shell'))
     assert.equal(config.state.home, state)
     assert.equal(config.env, undefined)
     assert.equal(result.stdout.includes('do-not-print'), false)

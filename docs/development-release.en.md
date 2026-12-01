@@ -49,6 +49,6 @@ corepack yarn check
 
 Multi-platform publishing uses the pinned MatrixMedia Publisher Worker. See [publisher-worker.json](../vendor/matrixmedia/publisher-worker.json) for build commands and artifact paths. The Desktop packages workflow builds the Worker before packaging each installer. For a local package, follow that workflow to initialize `matrixmedia-publisher` and build the Worker with Node.js `20.19.5`, then switch back to the root project's Node.js version for packaging. macOS uses the universal Worker and Windows uses the x64 Worker.
 
-The Desktop packages GitHub Actions workflow builds each installer target. Test prereleases include macOS installers for Apple silicon and Intel, a Windows x64 installer, and `SHA256SUMS`. Users install them manually from GitHub Releases or GitCode.
+The Desktop packages GitHub Actions workflow builds each installer target. Test prereleases include macOS installers for Apple silicon and Intel, a Windows x64 installer, and `SHA256SUMS`. The application menu checks public GitHub Releases for a newer installer for the current platform. Users download and install the update manually. Installers are also available on GitCode.
 
 See [e宝工坊 Releases](https://github.com/cqai-club/ebao-studio/releases) for downloads.
