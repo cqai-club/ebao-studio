@@ -6,14 +6,23 @@ import { assertSourceProvenance, mirrorMarker, validateMirrorSource } from './sc
 
 const root = '.official-desktop/releases/v0.0.21'
 const local = JSON.parse(readFileSync(root + '/provenance.json', 'utf8'))
-const api = target => JSON.parse(execFileSync('gh', ['api', 'repos/' + local.repository + '/' + target], { encoding: 'utf8' }))
-const release = api('releases/tags/' + local.tag)
+const api = (target, ...flags) => JSON.parse(execFileSync('gh', ['api', 'repos/' + local.repository + '/' + target, ...flags], { encoding: 'utf8' }))
+const expectDraft = process.env.EBAO_EXPECT_DRAFT === 'true'
+let release
+if (expectDraft) {
+  const matches = api('releases?per_page=100', '--paginate', '--slurp')
+    .flat().filter(candidate => candidate.tag_name === local.tag)
+  assert.equal(matches.length, 1)
+  release = matches[0]
+} else {
+  release = api('releases/tags/' + local.tag)
+}
 const ref = api('git/ref/tags/' + local.tag)
 assert.equal(ref.object.type, 'tag')
 assert.equal(release.tag_name, local.tag)
-assert.equal(release.draft, process.env.EBAO_EXPECT_DRAFT === 'true')
+assert.equal(release.draft, expectDraft)
 assert.equal(release.prerelease, true)
-assert.deepEqual(assertSourceProvenance(release, api('git/tags/' + ref.object.sha)), local)
+assert.deepEqual(assertSourceProvenance({ ...release, draft: false }, api('git/tags/' + ref.object.sha)), local)
 const assets = release.assets.map(({ name, size, digest, state }) => {
   assert.equal(state, 'uploaded')
   assert.equal(size, statSync(root + '/assets/' + name).size)
